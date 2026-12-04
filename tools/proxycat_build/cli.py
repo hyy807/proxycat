@@ -116,6 +116,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     _add_mihomo_build_options(p, target=False)
 
+    command("mihomo-patch", "apply the reproducible ProxyCat core fixes", lambda _: mihomo.apply_patches())
     command("mihomo-init", "initialize the mihomo submodule", lambda _: mihomo.initialize())
     command("mihomo-upgrade", "checkout origin/Meta and rebuild", lambda _: mihomo.upgrade())
     p = command(

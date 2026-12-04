@@ -28,6 +28,11 @@ jobs:
         with:
           go-version-file: libmihomo/go.mod
           cache-dependency-path: libmihomo/go.sum
+      - name: Apply ProxyCat core fixes
+        run: python3 build.py mihomo-patch
+      - name: Test core probe scheduler
+        working-directory: mihomo
+        run: go test -race ./adapter ./adapter/provider ./adapter/outboundgroup ./common/queue ./hub/route
       - name: Test libmihomo
         working-directory: libmihomo
         run: go test ./...

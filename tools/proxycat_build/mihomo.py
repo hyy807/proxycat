@@ -106,6 +106,26 @@ def initialize() -> None:
     print(f"==> mihomo submodule already initialized ({short})", flush=True)
 
 
+def apply_patches() -> None:
+    """Apply tracked core fixes; accept exact reapplication, reject drift."""
+    patches = sorted((ROOT / "patches" / "mihomo").glob("*.patch"))
+    if not patches:
+        raise BuildError("mihomo core patches are missing; use a complete checkout")
+    for patch_file in patches:
+        command = ["git", "-C", str(MIHOMO_DIR), "apply"]
+        forward = run([*command, "--check", str(patch_file)], capture=True, check=False, quiet=True)
+        if forward.returncode == 0:
+            run([*command, str(patch_file)])
+            continue
+        reverse = run([*command, "--reverse", "--check", str(patch_file)], capture=True, check=False, quiet=True)
+        if reverse.returncode != 0:
+            raise BuildError(
+                f"Core patch {patch_file.name} conflicts with mihomo. "
+                "Preserve local edits and review/rebase the patch before building.\n"
+                + (forward.stderr or "")
+            )
+
+
 def _require_initialized() -> None:
     if is_initialized():
         return
@@ -205,6 +225,7 @@ def build(
     gomobile: str | None = None,
 ) -> Path:
     _require_initialized()
+    apply_patches()
 
     if target not in BUILD_TARGETS:
         raise BuildError(

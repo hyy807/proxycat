@@ -1,0 +1,2 @@
+# Unified diffs contain significant context-line whitespace.
+patches/**/*.patch -whitespace

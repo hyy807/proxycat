@@ -1,0 +1,629 @@
+diff --git a/adapter/adapter.go b/adapter/adapter.go
+index 422232b..1855617 100644
+--- a/adapter/adapter.go
++++ b/adapter/adapter.go
+@@ -36,6 +36,7 @@ type Proxy struct {
+ 	alive   atomic.Bool
+ 	history *queue.Queue[C.DelayHistory]
+ 	extra   xsync.Map[string, *internalProxyState]
++	tests   probeTests
+ }
+ 
+ // Adapter implements C.Proxy
+@@ -164,6 +165,10 @@ func (p *Proxy) MarshalJSON() ([]byte, error) {
+ // URLTest get the delay for the specified URL
+ // implements C.Proxy
+ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (t uint16, err error) {
++	return p.scheduledURLTest(ctx, url, expectedStatus)
++}
++
++func (p *Proxy) urlTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (t uint16, err error) {
+ 	var satisfied bool
+ 
+ 	defer func() {
+diff --git a/adapter/outboundgroup/fallback.go b/adapter/outboundgroup/fallback.go
+index 98aaf20..1756176 100644
+--- a/adapter/outboundgroup/fallback.go
++++ b/adapter/outboundgroup/fallback.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"errors"
++	"github.com/metacubex/mihomo/common/probe"
+ 	"time"
+ 
+ 	"github.com/metacubex/mihomo/common/callback"
+@@ -138,8 +139,7 @@ func (f *Fallback) Set(name string) error {
+ 
+ 	f.selected = name
+ 	if !p.AliveForTestUrl(f.testUrl) {
+-		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(5000))
+-		defer cancel()
++		ctx := probe.WithTimeout(context.Background(), 5*time.Second)
+ 		expectedStatus, _ := utils.NewUnsignedRanges[uint16](f.expectedStatus)
+ 		_, _ = p.URLTest(ctx, f.testUrl, expectedStatus)
+ 	}
+diff --git a/adapter/probe_integration_test.go b/adapter/probe_integration_test.go
+new file mode 100644
+index 0000000..6ae71cf
+--- /dev/null
++++ b/adapter/probe_integration_test.go
+@@ -0,0 +1,88 @@
++package adapter_test
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/adapter/outboundgroup"
++	"github.com/metacubex/mihomo/adapter/provider"
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++)
++
++type measuredAdapter struct {
++	C.ProxyAdapter
++	name         string
++	active, peak *atomic.Int32
++	gate         <-chan struct{}
++}
++
++func (a *measuredAdapter) Name() string { return a.name }
++func (a *measuredAdapter) DialContext(ctx context.Context, _ *C.Metadata) (C.Conn, error) {
++	n := a.active.Add(1)
++	defer a.active.Add(-1)
++	for {
++		old := a.peak.Load()
++		if n <= old || a.peak.CompareAndSwap(old, n) {
++			break
++		}
++	}
++	select {
++	case <-a.gate:
++		return nil, errors.New("fixture stopped")
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	}
++}
++
++type fixtureProvider struct {
++	P.ProxyProvider
++	proxies []C.Proxy
++}
++
++func (p *fixtureProvider) Proxies() []C.Proxy { return p.proxies }
++func (p *fixtureProvider) Version() uint32    { return 1 }
++func (p *fixtureProvider) Touch()             {}
++
++// Exercise real GroupBase + HealthCheck + adapter.Proxy together, not an
++// extracted imitation of the fanout path. No network or user config needed.
++func TestMixedGroupProviderAndSingleProbePressure(t *testing.T) {
++	var active, peak atomic.Int32
++	gate := make(chan struct{})
++	proxies := make([]C.Proxy, 120)
++	for i := range proxies {
++		proxies[i] = adapter.NewProxy(&measuredAdapter{name: fmt.Sprint(i), active: &active, peak: &peak, gate: gate})
++	}
++	gb := outboundgroup.NewGroupBase(outboundgroup.GroupBaseOption{Providers: []P.ProxyProvider{&fixtureProvider{proxies: proxies}}})
++	var wg sync.WaitGroup
++	for i := 0; i < 3; i++ {
++		hc := provider.NewHealthCheck(proxies, "https://example.invalid", 1000, 0, false, nil)
++		// A real compatible provider owns the health check lifecycle.
++		compatible, err := provider.NewCompatibleProvider(fmt.Sprint(i), proxies, hc)
++		if err != nil {
++			t.Fatal(err)
++		}
++		wg.Add(1)
++		go func() { defer wg.Done(); compatible.HealthCheck(); _ = compatible.Close() }()
++	}
++	wg.Add(1)
++	go func() { defer wg.Done(); _, _ = gb.URLTest(context.Background(), "https://example.invalid", nil) }()
++	wg.Add(1)
++	go func() {
++		defer wg.Done()
++		_, _ = proxies[0].URLTest(context.Background(), "https://example.invalid", nil)
++	}()
++	time.Sleep(150 * time.Millisecond)
++	close(gate)
++	wg.Wait()
++	t.Logf("mixed callers nodes=120 peak_active_tests=%d", peak.Load())
++	if peak.Load() > 4 || peak.Load() == 0 {
++		t.Fatalf("unexpected global peak: %d", peak.Load())
++	}
++}
+diff --git a/adapter/probe_limit.go b/adapter/probe_limit.go
+new file mode 100644
+index 0000000..45dc9ba
+--- /dev/null
++++ b/adapter/probe_limit.go
+@@ -0,0 +1,103 @@
++package adapter
++
++import (
++	"context"
++	"fmt"
++	"github.com/metacubex/mihomo/common/probe"
++	"github.com/metacubex/mihomo/common/utils"
++	"sync"
++	"time"
++)
++
++// Shared by all providers, groups and individual requests, on every platform.
++// Keep the cap conservative for the iOS packet tunnel memory budget.
++var probeSlots = make(chan struct{}, 4)
++
++type probeCall struct {
++	done   chan struct{}
++	cancel context.CancelFunc
++	users  int
++	delay  uint16
++	err    error
++}
++type probeKey struct {
++	url, status string
++	unified     bool
++}
++type probeTests struct {
++	mu    sync.Mutex
++	calls map[probeKey]*probeCall
++}
++
++func acquireProbe(ctx context.Context) (func(), error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	select {
++	case probeSlots <- struct{}{}:
++		if err := ctx.Err(); err != nil {
++			<-probeSlots
++			return nil, err
++		}
++		return func() { <-probeSlots }, nil
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	}
++}
++
++func (p *Proxy) scheduledURLTest(ctx context.Context, url string, expected utils.IntRanges[uint16]) (uint16, error) {
++	if err := ctx.Err(); err != nil {
++		return 0, err
++	}
++	key := probeKey{url, fmt.Sprint(expected, "/", probe.Timeout(ctx, 30*time.Second)), UnifiedDelay.Load()}
++	tests := &p.tests
++	tests.mu.Lock()
++	if tests.calls == nil {
++		tests.calls = make(map[probeKey]*probeCall)
++	}
++	call := tests.calls[key]
++	if call == nil {
++		// Independent waiters: only cancel shared work when the last waiter leaves.
++		work, cancel := context.WithCancel(context.WithoutCancel(ctx))
++		call = &probeCall{done: make(chan struct{}), cancel: cancel}
++		tests.calls[key] = call
++		go func(c *probeCall) {
++			release, err := acquireProbe(work)
++			if err == nil {
++				// Queueing does not consume the configured per-node timeout.
++				testCtx, stop := context.WithTimeout(work, probe.Timeout(ctx, 30*time.Second))
++				c.delay, c.err = p.urlTest(testCtx, url, expected)
++				stop()
++				release()
++			} else {
++				c.err = err
++			}
++			cancel()
++			tests.mu.Lock()
++			if tests.calls[key] == c {
++				delete(tests.calls, key)
++			}
++			close(c.done)
++			tests.mu.Unlock()
++		}(call)
++	}
++	call.users++
++	tests.mu.Unlock()
++	defer func() {
++		tests.mu.Lock()
++		defer tests.mu.Unlock()
++		call.users--
++		if call.users == 0 {
++			call.cancel()
++			if tests.calls[key] == call {
++				delete(tests.calls, key)
++			}
++		}
++	}()
++	select {
++	case <-ctx.Done():
++		return 0, ctx.Err()
++	case <-call.done:
++		return call.delay, call.err
++	}
++}
+diff --git a/adapter/probe_limit_test.go b/adapter/probe_limit_test.go
+new file mode 100644
+index 0000000..c1c6295
+--- /dev/null
++++ b/adapter/probe_limit_test.go
+@@ -0,0 +1,197 @@
++package adapter
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"github.com/metacubex/mihomo/common/probe"
++	C "github.com/metacubex/mihomo/constant"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++type pressureAdapter struct {
++	C.ProxyAdapter
++	active, peak *atomic.Int32
++	gate         <-chan struct{}
++	entered      chan<- struct{}
++}
++
++func (a *pressureAdapter) DialContext(ctx context.Context, _ *C.Metadata) (C.Conn, error) {
++	n := a.active.Add(1)
++	defer a.active.Add(-1)
++	for {
++		old := a.peak.Load()
++		if n <= old || a.peak.CompareAndSwap(old, n) {
++			break
++		}
++	}
++	if a.entered != nil {
++		a.entered <- struct{}{}
++	}
++	select {
++	case <-a.gate:
++		return nil, errors.New("test dial stopped")
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	}
++}
++func TestURLTestGlobalProbeLimit(t *testing.T) {
++	var active, peak atomic.Int32
++	gate := make(chan struct{})
++	var wg sync.WaitGroup
++	// Distinct proxies model simultaneous provider, group and individual requests.
++	for i := 0; i < 120; i++ {
++		p := NewProxy(&pressureAdapter{active: &active, peak: &peak, gate: gate})
++		wg.Add(1)
++		go func() { defer wg.Done(); _, _ = p.URLTest(context.Background(), "https://example.invalid", nil) }()
++	}
++	time.Sleep(150 * time.Millisecond)
++	close(gate)
++	wg.Wait()
++	t.Logf("nodes=120 peak_active_tests=%d", peak.Load())
++	if peak.Load() > 4 {
++		t.Fatalf("global probe limit exceeded: %d > 4", peak.Load())
++	}
++}
++func TestURLTestSameProxySharesProbe(t *testing.T) {
++	var active, peak atomic.Int32
++	gate := make(chan struct{})
++	p := NewProxy(&pressureAdapter{active: &active, peak: &peak, gate: gate})
++	var wg sync.WaitGroup
++	for i := 0; i < 20; i++ {
++		wg.Add(1)
++		go func() { defer wg.Done(); _, _ = p.URLTest(context.Background(), "https://example.invalid", nil) }()
++	}
++	time.Sleep(150 * time.Millisecond)
++	close(gate)
++	wg.Wait()
++	if peak.Load() != 1 {
++		t.Fatalf("same node/URL probed concurrently %d times", peak.Load())
++	}
++	if len(p.DelayHistory()) != 1 {
++		t.Fatalf("duplicate histories: %d", len(p.DelayHistory()))
++	}
++}
++
++func TestURLTestQueuePreservesProbeTimeout(t *testing.T) {
++	var active, peak atomic.Int32
++	gate := make(chan struct{})
++	entered := make(chan struct{}, 4)
++	var wg sync.WaitGroup
++	for i := 0; i < 4; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			p := NewProxy(&pressureAdapter{active: &active, peak: &peak, gate: gate, entered: entered})
++			_, _ = p.URLTest(context.Background(), "https://example.invalid", nil)
++		}()
++	}
++	for i := 0; i < 4; i++ {
++		<-entered
++	}
++	queuedEntered := make(chan struct{}, 1)
++	p := NewProxy(&pressureAdapter{active: &active, peak: &peak, gate: make(chan struct{}), entered: queuedEntered})
++	done := make(chan error, 1)
++	go func() {
++		ctx := probe.WithTimeout(context.Background(), 40*time.Millisecond)
++		_, err := p.URLTest(ctx, "https://example.invalid", nil)
++		done <- err
++	}()
++	time.Sleep(100 * time.Millisecond)
++	close(gate)
++	wg.Wait()
++	<-done
++	select {
++	case <-queuedEntered:
++	default:
++		t.Fatal("queue consumed the per-node budget: node never tested")
++	}
++}
++
++func TestURLTestSharedWaiterCancellation(t *testing.T) {
++	var active, peak atomic.Int32
++	gate := make(chan struct{})
++	entered := make(chan struct{}, 1)
++	p := NewProxy(&pressureAdapter{active: &active, peak: &peak, gate: gate, entered: entered})
++	first, cancel := context.WithCancel(context.Background())
++	done1 := make(chan error, 1)
++	done2 := make(chan error, 1)
++	go func() { _, err := p.URLTest(first, "https://example.invalid", nil); done1 <- err }()
++	<-entered
++	go func() { _, err := p.URLTest(context.Background(), "https://example.invalid", nil); done2 <- err }()
++	deadline := time.Now().Add(time.Second)
++	for {
++		p.tests.mu.Lock()
++		users := 0
++		for _, call := range p.tests.calls {
++			users = call.users
++		}
++		p.tests.mu.Unlock()
++		if users == 2 {
++			break
++		}
++		if time.Now().After(deadline) {
++			close(gate)
++			cancel()
++			t.Fatal("second waiter did not join")
++		}
++		time.Sleep(time.Millisecond)
++	}
++	cancel()
++	if err := <-done1; !errors.Is(err, context.Canceled) {
++		t.Fatal(err)
++	}
++	select {
++	case err := <-done2:
++		t.Fatalf("canceling one waiter stopped shared probe: %v", err)
++	case <-time.After(20 * time.Millisecond):
++	}
++	close(gate)
++	if err := <-done2; err == nil || errors.Is(err, context.Canceled) {
++		t.Fatalf("wrong shared result: %v", err)
++	}
++}
++
++func TestURLTestParentDeadlineStillBoundsQueue(t *testing.T) {
++	var active, peak atomic.Int32
++	p := NewProxy(&pressureAdapter{active: &active, peak: &peak, gate: make(chan struct{})})
++	ctx, cancel := context.WithTimeout(probe.WithTimeout(context.Background(), time.Second), 20*time.Millisecond)
++	defer cancel()
++	_, err := p.URLTest(ctx, "https://example.invalid", nil)
++	if !errors.Is(err, context.DeadlineExceeded) {
++		t.Fatalf("parent deadline not respected: %v", err)
++	}
++}
++
++func TestURLTestCanceledQueueDoesNotRecordFailure(t *testing.T) {
++	var active, peak atomic.Int32
++	gate := make(chan struct{})
++	entered := make(chan struct{}, 4)
++	var wg sync.WaitGroup
++	for i := 0; i < 4; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			p := NewProxy(&pressureAdapter{active: &active, peak: &peak, gate: gate, entered: entered})
++			_, _ = p.URLTest(context.Background(), "https://example.invalid", nil)
++		}()
++	}
++	for i := 0; i < 4; i++ {
++		<-entered
++	}
++	p := NewProxy(&pressureAdapter{active: &active, peak: &peak, gate: gate})
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	_, err := p.URLTest(ctx, "https://example.invalid", nil)
++	close(gate)
++	wg.Wait()
++	if !errors.Is(err, context.Canceled) {
++		t.Fatal(fmt.Sprint(err))
++	}
++	if len(p.DelayHistory()) != 0 {
++		t.Fatal("queued cancellation must not mark an untested node dead")
++	}
++}
+diff --git a/adapter/provider/healthcheck.go b/adapter/provider/healthcheck.go
+index 822a00d..9af8c6d 100644
+--- a/adapter/provider/healthcheck.go
++++ b/adapter/provider/healthcheck.go
+@@ -2,6 +2,7 @@ package provider
+ 
+ import (
+ 	"context"
++	"github.com/metacubex/mihomo/common/probe"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -178,8 +179,7 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
+ 
+ 		p := proxy
+ 		b.Go(func() error {
+-			ctx, cancel := context.WithTimeout(hc.ctx, hc.timeout)
+-			defer cancel()
++			ctx := probe.WithTimeout(hc.ctx, hc.timeout)
+ 			log.Debugln("Health Checking, proxy: %s, url: %s, id: {%s}", p.Name(), url, uid)
+ 			_, _ = p.URLTest(ctx, url, expectedStatus)
+ 			log.Debugln("Health Checked, proxy: %s, url: %s, alive: %t, delay: %d ms uid: {%s}", p.Name(), url, p.AliveForTestUrl(url), p.LastDelayForTestUrl(url), uid)
+diff --git a/common/probe/context.go b/common/probe/context.go
+new file mode 100644
+index 0000000..0286924
+--- /dev/null
++++ b/common/probe/context.go
+@@ -0,0 +1,21 @@
++package probe
++
++import (
++	"context"
++	"time"
++)
++
++type timeoutKey struct{}
++
++// WithTimeout sets the per-node budget. Unlike a context deadline it starts
++// after admission; the parent context still cancels the entire operation.
++func WithTimeout(ctx context.Context, timeout time.Duration) context.Context {
++	return context.WithValue(ctx, timeoutKey{}, timeout)
++}
++
++func Timeout(ctx context.Context, fallback time.Duration) time.Duration {
++	if timeout, ok := ctx.Value(timeoutKey{}).(time.Duration); ok {
++		return timeout
++	}
++	return fallback
++}
+diff --git a/common/queue/queue.go b/common/queue/queue.go
+index c328420..6488399 100644
+--- a/common/queue/queue.go
++++ b/common/queue/queue.go
+@@ -23,26 +23,24 @@ func (q *Queue[T]) Put(items ...T) {
+ 
+ // Pop returns the head of items.
+ func (q *Queue[T]) Pop() (head T) {
++	q.lock.Lock()
++	defer q.lock.Unlock()
+ 	if len(q.items) == 0 {
+ 		return
+ 	}
+-
+-	q.lock.Lock()
+ 	head = q.items[0]
+ 	q.items = q.items[1:]
+-	q.lock.Unlock()
+ 	return head
+ }
+ 
+ // Last returns the last of item.
+ func (q *Queue[T]) Last() (last T) {
++	q.lock.RLock()
++	defer q.lock.RUnlock()
+ 	if len(q.items) == 0 {
+ 		return
+ 	}
+-
+-	q.lock.RLock()
+ 	last = q.items[len(q.items)-1]
+-	q.lock.RUnlock()
+ 	return last
+ }
+ 
+diff --git a/hub/route/probe_delay_test.go b/hub/route/probe_delay_test.go
+new file mode 100644
+index 0000000..38f5bf2
+--- /dev/null
++++ b/hub/route/probe_delay_test.go
+@@ -0,0 +1,60 @@
++package route
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/metacubex/http"
++	"github.com/metacubex/http/httptest"
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/common/probe"
++	"github.com/metacubex/mihomo/common/utils"
++	C "github.com/metacubex/mihomo/constant"
++)
++
++type deadlineProxy struct {
++	C.Proxy
++	timeout time.Duration
++	parent  context.Context
++}
++
++func (p *deadlineProxy) URLTest(ctx context.Context, _ string, _ utils.IntRanges[uint16]) (uint16, error) {
++	p.timeout = probe.Timeout(ctx, 0)
++	p.parent = ctx
++	return 0, context.DeadlineExceeded
++}
++func TestSingleDelayUsesPostAdmissionTimeoutAndReturns504(t *testing.T) {
++	p := &deadlineProxy{}
++	req := httptest.NewRequest("GET", "/proxies/test/delay?timeout=47&url=https://example.invalid", nil)
++	req = req.WithContext(context.WithValue(req.Context(), CtxKeyProxy, C.Proxy(p)))
++	rec := httptest.NewRecorder()
++	getProxyDelay(rec, req)
++	if p.timeout != 47*time.Millisecond {
++		t.Fatalf("per-node budget missing: %v", p.timeout)
++	}
++	if _, ok := p.parent.Deadline(); ok {
++		t.Fatal("REST timeout must not start before admission")
++	}
++	if rec.Code != http.StatusGatewayTimeout {
++		t.Fatalf("want 504, got %d", rec.Code)
++	}
++}
++
++// Ensure the handler keeps the original request cancellation context rather
++// than creating a background context that would leave queued work behind.
++func TestSingleDelayRequestCancellation(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	p := adapter.NewProxy(nil)
++	req := httptest.NewRequest("GET", "/proxies/test/delay?timeout=500&url=https://example.invalid", nil)
++	req = req.WithContext(context.WithValue(ctx, CtxKeyProxy, C.Proxy(p)))
++	rec := httptest.NewRecorder()
++	getProxyDelay(rec, req)
++	if rec.Code != http.StatusGatewayTimeout {
++		t.Fatalf("want 504, got %d", rec.Code)
++	}
++	if len(p.DelayHistory()) != 0 {
++		t.Fatal("canceled queued probe changed history")
++	}
++}
+diff --git a/hub/route/proxies.go b/hub/route/proxies.go
+index e8623b5..1655922 100644
+--- a/hub/route/proxies.go
++++ b/hub/route/proxies.go
+@@ -2,7 +2,9 @@ package route
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
++	"github.com/metacubex/mihomo/common/probe"
+ 	"strconv"
+ 	"time"
+ 
+@@ -122,11 +124,10 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
+ 
+ 	proxy := r.Context().Value(CtxKeyProxy).(C.Proxy)
+ 
+-	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(timeout))
+-	defer cancel()
++	ctx := probe.WithTimeout(r.Context(), time.Millisecond*time.Duration(timeout))
+ 
+ 	delay, err := proxy.URLTest(ctx, url, expectedStatus)
+-	if ctx.Err() != nil {
++	if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+ 		render.Status(r, http.StatusGatewayTimeout)
+ 		render.JSON(w, r, ErrRequestTimeout)
+ 		return
